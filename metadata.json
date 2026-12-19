@@ -1,0 +1,6 @@
+{
+  "name": "Payoza",
+  "description": "Private Multi-Website Centralized Wallet & Payment Management Platform. One Wallet. All Your Services.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

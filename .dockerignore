@@ -1,0 +1,14 @@
+node_modules
+dist
+server.js
+.git
+.gitignore
+.env
+.env.*
+.paynova-data
+.paynova-proofs
+.paynova-logos
+*.log
+coverage
+Dockerfile
+.dockerignore
