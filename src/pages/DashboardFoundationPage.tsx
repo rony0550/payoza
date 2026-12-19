@@ -548,6 +548,15 @@ export function DashboardFoundationPage() {
               transactionId: paymentRecord.transactionId,
               receiptNumber: paymentRecord.receiptNumber,
             });
+            // Activate the paid order on the connecting website (signed
+            // webhook). Fallback path only — the server settles instantly at
+            // OTP verification, but this keeps the merchant in sync if the
+            // customer's dashboard settles it instead.
+            await dispatchPaymentFulfillment({
+              paymentId: paymentRecord.paymentId,
+              customerAccount: req.customerEmail || uid,
+              orderKind: /credit/i.test(req.serviceName) ? 'credits' : 'plan',
+            });
             setGeneratedOtps((prev) => {
               const next = { ...prev };
               delete next[req.requestId];
@@ -1224,58 +1233,91 @@ export function DashboardFoundationPage() {
 
   const generatedIntegrationPrompt =
     promptMode === 'webhook'
-      ? `Add a Payoza Wallet Webhook Fulfillment endpoint to this website/app so whenever a user selects a plan or credit pack inside Payoza Wallet (${payozaBaseUrl}/dashboard?tab=pay) and pays, their subscription or credits are automatically activated here in real time.
+      ? `Add a Payoza Wallet Webhook Fulfillment endpoint to this website/app so whenever a customer pays with their Payoza USD wallet — either from the Payoza Dashboard Pay tab (${payozaBaseUrl}/dashboard?tab=pay) or through the OTP checkout flow — their subscription or credits are activated instantly here in real time.
 
 Payoza Website ID: ${activePromptSiteId}
 Payoza Server Origin: ${payozaBaseUrl}
 Environment Secret: PAYOZA_WEBHOOK_SECRET=${activePromptWebhookSecret}
 
 Implement this exact backend POST webhook handler (e.g. POST /api/payoza/webhook):
-1. Read the raw JSON body string AND headers:
+1. Read the raw JSON body string AND these headers:
    - X-Payoza-Signature (format: "t=<unix_seconds>,v1=<hex_hmac>")
    - X-Payoza-Timestamp
    - X-Payoza-Event ("payment.succeeded" or "payment.test")
-2. Verify HMAC-SHA256 signature BEFORE trusting anything:
-   - Check timestamp is within 5 minutes (Math.abs(Date.now()/1000 - Number(timestamp)) <= 300).
+   - X-Payoza-Delivery (unique delivery id, useful for logging)
+2. Verify the HMAC-SHA256 signature BEFORE trusting anything (reject 401 when invalid):
+   - Check the timestamp is within 5 minutes (Math.abs(Date.now()/1000 - Number(timestamp)) <= 300).
    - Compute expected = crypto.createHmac("sha256", process.env.PAYOZA_WEBHOOK_SECRET).update(\`\${timestamp}.\${rawBody}\`).digest("hex").
-   - Compare with crypto.timingSafeEqual(Buffer.from(v1), Buffer.from(expected)). Reject 401 if invalid.
+   - Compare with crypto.timingSafeEqual(Buffer.from(v1), Buffer.from(expected)).
 3. For event === "payment.test", return HTTP 200 { ok: true, received: "test" }.
 4. For event === "payment.succeeded", read payload.data:
-   - data.paymentId (idempotency key: ignore/return 200 if already processed!)
-   - data.websiteId (verify === "${activePromptSiteId}")
-   - data.customerAccount & data.customerEmail (look up user account in your database)
-   - data.orderKind ("plan" or "credits")
-   - data.serviceName, data.subscriptionPlan, data.amountUsd, data.receiptNumber
-5. Activate the purchased subscription plan or add the credit amount to the matching user in your database atomically, record data.paymentId so duplicates are ignored, and return HTTP 200 { ok: true, activated: true }.`
+   - data.paymentId (idempotency key: return 200 immediately if already processed!)
+   - data.websiteId (must equal "${activePromptSiteId}")
+   - data.orderId, data.serviceName, data.orderKind ("plan" or "credits")
+   - data.customerEmail & data.customerAccount (look up the matching user in your database)
+   - data.amountUsd, data.amountMinor, data.currency
+   - data.transactionId, data.receiptNumber
+5. Atomically activate the purchased subscription plan or add the credit amount for the matching user, persist data.paymentId so duplicates are ignored, and return HTTP 200 { ok: true, activated: true }.
+6. Respond within 8 seconds (Payoza times out after 8s) and run any slow work asynchronously.`
       : promptMode === 'api'
-        ? `Add a "Pay with Payoza (USD Wallet)" payment option to this website/app so customers can pay using their Payoza USD balance (which they fund via bKash, Rizon, or Skrill inside Payoza).
+        ? `Add a "Pay with Payoza (USD Wallet)" payment option to this website/app so customers can pay straight from their Payoza USD balance (funded via bKash, Payoneer or Skrill inside Payoza) without leaving your checkout.
 
 Payoza Server Base URL: ${payozaBaseUrl}
 Website ID: ${activePromptSiteId}${selectedExtWebsite?.requireApiKey ? `\nAPI Key Header: X-Payoza-Key: ${activePromptApiKey}` : ''}
 
-Implement this exact checkout flow:
-1. Ask the customer for their Payoza Gmail/email address (and display the order amount in USD, e.g., "25.00").
-2. When they click "Pay with Payoza", send a POST request to:
-   ${payozaBaseUrl}/api/v1/checkout/requests
-   Headers: Content-Type: application/json${selectedExtWebsite?.requireApiKey ? `, X-Payoza-Key: ${activePromptApiKey}` : ''}
-   JSON Body: { "websiteId": "${activePromptSiteId}", "customerEmail": "<email>", "amountUsd": "<amount>", "serviceName": "<item_or_plan>", "orderId": "<unique_order_id>" }
-3. Save the returned "request.requestId" and display a 6-digit One-Time OTP input field (valid for 1 minute) telling the customer: "Open your Payoza Dashboard (${payozaBaseUrl}/dashboard) to copy your 1-minute 6-digit OTP and paste it here."
-4. Poll GET ${payozaBaseUrl}/api/v1/checkout/requests/<requestId> every 2 seconds. Also show a 60-second countdown based on "request.otpExpiresAtUtc" and if it expires, notify the user to click "Resend OTP" in Payoza.
-5. When the customer enters the 6-digit OTP and submits, POST to:
-   ${payozaBaseUrl}/api/v1/checkout/requests/<requestId>/verify-otp
-   JSON Body: { "otp": "<6_digit_code>" }
-6. Continue polling GET ${payozaBaseUrl}/api/v1/checkout/requests/<requestId> until "request.status === 'settled'", then mark the order as PAID and display "request.receiptNumber" and "request.transactionId".`
-        : `Add a "Pay with Payoza (USD)" button to this website/app that initiates a server-side Payoza request and guides the customer to their Payoza OTP Requests tab.
+Implement this exact server-side checkout flow:
 
-1. When the customer submits their Payoza email and clicks Pay, call:
+1. Create the payment request (call from your server):
    POST ${payozaBaseUrl}/api/v1/checkout/requests
    Headers: Content-Type: application/json${selectedExtWebsite?.requireApiKey ? `, X-Payoza-Key: ${activePromptApiKey}` : ''}
-   JSON Body: { "websiteId": "${activePromptSiteId}", "customerEmail": "<email>", "amountUsd": "<amount>", "serviceName": "<item_or_plan>", "orderId": "<unique_order_id>" }
+   JSON Body: { "websiteId": "${activePromptSiteId}", "customerEmail": "<email>", "amountUsd": "25.00", "serviceName": "<item or plan>", "orderId": "<unique order id>" }
+   Response: 201 { success: true, request: { requestId, status: "awaiting_otp", amountMinor, currency: "USD", expiresAtUtc, ... } }
+   (Amount must be between $0.50 and $10,000.00 USD.)
 
-2. Open or link the customer to their Payoza OTP Requests page in a new tab:
-   ${payozaBaseUrl}/dashboard?tab=otp-requests
+2. Show a 6-digit OTP input and tell the customer: "Open your Payoza Dashboard (${payozaBaseUrl}/dashboard?tab=otp-requests), copy the 1-minute 6-digit OTP for this payment, and paste it here." You may show a 60-second countdown from request.otpExpiresAtUtc.
 
-3. Provide an OTP input on your checkout page that submits POST ${payozaBaseUrl}/api/v1/checkout/requests/<requestId>/verify-otp with { "otp": "<6_digit_code>" }, and poll GET ${payozaBaseUrl}/api/v1/checkout/requests/<requestId> until "request.status === 'settled'" before unlocking the order.`;
+3. Verify the OTP — this ALSO settles the payment instantly (the wallet debit AND the merchant webhook happen inside this call):
+   POST ${payozaBaseUrl}/api/v1/checkout/requests/<requestId>/verify-otp
+   JSON Body: { "otp": "<6_digit_code>" }
+   Success response:
+   {
+     "success": true,
+     "verified": true,
+     "settled": true,
+     "settlement": { "attempted": true, "settled": true, "paymentId": "...", "transactionId": "...", "receiptNumber": "...", "webhookStatus": "delivered" },
+     "request": { "status": "settled", "paymentId": "...", "transactionId": "...", "receiptNumber": "..." }
+   }
+
+4. Handle the result:
+   - settled === true → mark the order PAID immediately (do NOT wait or poll). Show request.receiptNumber and request.transactionId.
+   - settled === false → the wallet could not be charged; show settlement.error (e.g. "Insufficient USD wallet balance.") and tell the customer to top up then request a fresh OTP. The request returns to "awaiting_otp". Do NOT fulfil the order.
+   - OTP problems return HTTP 400 { success: false, error } (wrong OTP, expired OTP, or 5 wrong attempts = locked). Show that message.
+
+5. Activate the order with EITHER of these (both are safe together — activation is idempotent by paymentId):
+   (a) The verify-otp response above (settled === true with settlement.paymentId) — fastest.
+   (b) The signed "payment.succeeded" webhook Payoza sends to your site URL (see the Wallet Auto-Activation guide) — recommended as the source of truth so activation never depends on the customer's browser.
+
+6. Optional fallback: if a response was lost, poll GET ${payozaBaseUrl}/api/v1/checkout/requests/<requestId> until request.status === "settled". Status flow: awaiting_otp → otp_generated → otp_verified → settled (or expired / locked).`
+        : `Add a "Pay with Payoza (USD)" button that creates a Payoza payment request server-side, then guides the customer to their Payoza dashboard to copy the OTP and paste it back on your page.
+
+Payoza Server Base URL: ${payozaBaseUrl}
+Website ID: ${activePromptSiteId}${selectedExtWebsite?.requireApiKey ? `\nAPI Key Header: X-Payoza-Key: ${activePromptApiKey}` : ''}
+
+1. When the customer submits their Payoza email and clicks Pay, call from your server:
+   POST ${payozaBaseUrl}/api/v1/checkout/requests
+   Headers: Content-Type: application/json${selectedExtWebsite?.requireApiKey ? `, X-Payoza-Key: ${activePromptApiKey}` : ''}
+   JSON Body: { "websiteId": "${activePromptSiteId}", "customerEmail": "<email>", "amountUsd": "<amount>", "serviceName": "<item or plan>", "orderId": "<unique order id>" }
+   Keep the returned request.requestId.
+
+2. Open ${payozaBaseUrl}/dashboard?tab=otp-requests in a new tab so the customer can copy their 1-minute 6-digit OTP.
+
+3. On your checkout page, collect the OTP and submit:
+   POST ${payozaBaseUrl}/api/v1/checkout/requests/<requestId>/verify-otp
+   JSON Body: { "otp": "<6_digit_code>" }
+   → If the response has "settled": true, the wallet is already debited and Payoza dispatched the activation webhook — unlock the order right away using settlement.paymentId / request.receiptNumber.
+   → If "settled": false, show settlement.error and let the customer retry with a fresh OTP (the request goes back to "awaiting_otp").
+
+4. The signed "payment.succeeded" webhook to your site URL is the recommended source of truth for final activation.`;
 
   const handleOpenProofPreview = async (proofUrl: string) => {
     if (!proofUrl.startsWith('/api/v1/uploads/proof/')) {

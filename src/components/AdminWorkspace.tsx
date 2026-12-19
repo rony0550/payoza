@@ -2337,7 +2337,7 @@ export function AdminWorkspace({
                 <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5 break-all">
                   {selectedPromptSiteId
                     ? `Selected Website ID: ${selectedPromptSiteId}`
-                    : 'Add or select one of your websites above to generate its webhook auto-activation or checkout prompt.'}
+                    : 'Add or select a website above to generate its webhook auto-activation or OTP checkout integration prompt.'}
                 </p>
               </div>
 
@@ -2413,7 +2413,75 @@ export function AdminWorkspace({
                     3. Instant Auto-Activation
                   </p>
                   <p className="text-[#64748B] dark:text-slate-400 mt-0.5">
-                    When users pick a website &amp; plan in Payoza and pay, Payoza signs &amp; dispatches the activation event immediately.
+                    When a customer pays in Payoza (wallet pay or OTP checkout), Payoza signs &amp; dispatches the activation event immediately.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {promptMode === 'api' && (
+              <div className="grid sm:grid-cols-3 gap-3 text-xs bg-[#F8FAFC] dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800 rounded-lg p-3.5">
+                <div>
+                  <p className="font-semibold text-[#0F172A] dark:text-white">
+                    1. Copy Website ID &amp; API Key
+                  </p>
+                  <p className="text-[#64748B] dark:text-slate-400 mt-0.5">
+                    Select your website above — its Website ID is filled in automatically. If{' '}
+                    <span className="font-mono">X-Payoza-Key</span> is required, copy the{' '}
+                    <span className="font-semibold">Checkout API Key</span> (shown once) into your
+                    server environment.
+                  </p>
+                </div>
+                <div>
+                  <p className="font-semibold text-[#0F172A] dark:text-white">
+                    2. Paste the Prompt in Your Project
+                  </p>
+                  <p className="text-[#64748B] dark:text-slate-400 mt-0.5">
+                    Paste the prompt below into your website codebase so your backend exposes{' '}
+                    <span className="font-mono">create → OTP → verify-otp</span>.
+                  </p>
+                </div>
+                <div>
+                  <p className="font-semibold text-[#0F172A] dark:text-white">
+                    3. Verify = Instant Settle
+                  </p>
+                  <p className="text-[#64748B] dark:text-slate-400 mt-0.5">
+                    Verifying the OTP debits the customer's wallet AND fires the signed{' '}
+                    <span className="font-mono">payment.succeeded</span> webhook — unlock the order on{' '}
+                    <span className="font-mono">settled: true</span>.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {promptMode === 'redirect' && (
+              <div className="grid sm:grid-cols-3 gap-3 text-xs bg-[#F8FAFC] dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800 rounded-lg p-3.5">
+                <div>
+                  <p className="font-semibold text-[#0F172A] dark:text-white">
+                    1. Create Request Server-Side
+                  </p>
+                  <p className="text-[#64748B] dark:text-slate-400 mt-0.5">
+                    POST <span className="font-mono">/api/v1/checkout/requests</span> with your Website
+                    ID, customer email, amount and order ID.
+                  </p>
+                </div>
+                <div>
+                  <p className="font-semibold text-[#0F172A] dark:text-white">
+                    2. Send Customer to Payoza
+                  </p>
+                  <p className="text-[#64748B] dark:text-slate-400 mt-0.5">
+                    Open the Payoza OTP Requests tab so the customer copies their 1-minute 6-digit OTP
+                    and pastes it back on your page.
+                  </p>
+                </div>
+                <div>
+                  <p className="font-semibold text-[#0F172A] dark:text-white">
+                    3. Verify = Instant Settle
+                  </p>
+                  <p className="text-[#64748B] dark:text-slate-400 mt-0.5">
+                    Submit the OTP to <span className="font-mono">/verify-otp</span> — a{' '}
+                    <span className="font-mono">settled: true</span> response (or the webhook) means the
+                    order is fully paid.
                   </p>
                 </div>
               </div>
@@ -2421,7 +2489,7 @@ export function AdminWorkspace({
 
             <textarea
               readOnly
-              rows={12}
+              rows={18}
               value={generatedIntegrationPrompt}
               className="w-full p-3 text-xs font-mono leading-relaxed bg-[#F8FAFC] dark:bg-[#0B1120] border border-slate-200 dark:border-slate-700 rounded-lg text-[#0F172A] dark:text-slate-200"
             />

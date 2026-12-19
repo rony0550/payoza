@@ -301,6 +301,127 @@ end;
 $$;
 
 -- ---------------------------------------------------------------------------
+-- Checkout settlement for an explicit user (server-side / service-role only)
+-- ---------------------------------------------------------------------------
+-- Same atomic wallet debit + ledger write as public.execute_central_payment,
+-- except the target customer is passed explicitly (p_user_id) instead of being
+-- derived from auth.uid(). This lets the trusted Payoza backend settle a
+-- verified One-Time OTP checkout immediately, even when the customer's
+-- dashboard is not open.
+--
+-- SECURITY: this function can debit ANY wallet, so it must never be reachable
+-- from anon/authenticated PostgREST requests. EXECUTE is revoked from those
+-- roles and granted to service_role only (see migrations/api_grants.sql).
+create or replace function public.settle_checkout_payment_for_user(
+  p_user_id uuid,
+  p_website_id text,
+  p_order_id text,
+  p_service_name text,
+  p_subscription_plan text,
+  p_amount_minor bigint,
+  p_idempotency_key text
+)
+returns setof public.payments
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := p_user_id;
+  v_wallet public.wallets;
+  v_site public.websites;
+  v_existing text;
+  v_payment_id text;
+  v_ledger text;
+  v_txn text;
+  v_receipt text;
+  v_new_balance bigint;
+begin
+  if v_uid is null then
+    raise exception 'A target user id is required for checkout settlement.';
+  end if;
+
+  select target_id into v_existing
+    from public.idempotency_records
+    where key_id = p_idempotency_key;
+
+  if v_existing is not null then
+    if exists (select 1 from public.payments where payment_id = v_existing) then
+      return query select * from public.payments where payment_id = v_existing;
+      return;
+    end if;
+    raise exception 'Duplicate payment blocked by idempotency check.';
+  end if;
+
+  select * into v_site from public.websites where website_id = p_website_id;
+  if not found then
+    raise exception 'Selected website is not registered.';
+  end if;
+  if v_site.status <> 'active' then
+    raise exception 'This website is currently disabled for payments.';
+  end if;
+
+  select * into v_wallet from public.wallets where user_id = v_uid for update;
+  if not found then
+    raise exception 'Customer wallet not found.';
+  end if;
+  if v_wallet.status <> 'active' then
+    raise exception 'Wallet is %. Payments are restricted.', v_wallet.status;
+  end if;
+  if p_amount_minor is null or p_amount_minor <= 0 then
+    raise exception 'Payment amount must be greater than zero.';
+  end if;
+  if v_wallet.available_balance_minor < p_amount_minor then
+    raise exception 'Insufficient USD wallet balance. Please submit an Add Money request first.';
+  end if;
+
+  v_new_balance := v_wallet.available_balance_minor - p_amount_minor;
+  update public.wallets
+    set available_balance_minor = v_new_balance,
+        total_spent_minor = total_spent_minor + p_amount_minor,
+        updated_at = now()
+    where user_id = v_uid;
+
+  v_payment_id := public.gen_id('pay');
+  v_txn := upper(public.gen_id('TXN'));
+  v_receipt := 'PNV-' || right((extract(epoch from clock_timestamp()) * 1000)::bigint::text, 8);
+
+  insert into public.payments
+    (payment_id, transaction_id, user_id, wallet_id, website_id, order_id, service_name,
+     subscription_plan, amount_minor, refunded_minor, currency, status,
+     idempotency_key, receipt_number)
+  values (
+    v_payment_id, v_txn, v_uid, v_uid, p_website_id,
+    coalesce(trim(p_order_id), ''), coalesce(trim(p_service_name), ''),
+    nullif(trim(coalesce(p_subscription_plan, '')), ''),
+    p_amount_minor, 0, 'USD', 'successful',
+    p_idempotency_key, v_receipt
+  );
+
+  v_ledger := public.gen_id('led');
+  insert into public.wallet_ledger
+    (ledger_id, wallet_id, user_id, transaction_id, entry_type, credit_minor, debit_minor,
+     balance_after_minor, reference_type, reference_id, description, actor_id)
+  values (
+    v_ledger, v_uid, v_uid, v_txn, 'debit', 0, p_amount_minor,
+    v_new_balance, 'payment', v_payment_id,
+    'Payment to ' || v_site.name || ' (' || trim(p_service_name) || ')', v_uid
+  );
+
+  insert into public.idempotency_records (key_id, user_id, operation, target_id)
+  values (p_idempotency_key, v_uid, 'checkout_settlement', v_payment_id);
+
+  insert into public.notifications (notification_id, user_id, event_type, title, message, is_read)
+  values (
+    public.gen_id('notif'), v_uid, 'payment.succeeded', 'Payment Successful',
+    'Paid for ' || trim(p_service_name) || ' on ' || v_site.name || ' (Receipt ' || v_receipt || ').', false
+  );
+
+  return query select * from public.payments where payment_id = v_payment_id;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Websites
 -- ---------------------------------------------------------------------------
 create or replace function public.set_website_status_admin(

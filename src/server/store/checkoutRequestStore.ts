@@ -268,6 +268,18 @@ export async function getPublicCheckoutRequest(
 }
 
 /**
+ * Internal accessor used by the server-side settlement service: returns the
+ * raw stored record (including the bound authorizedUid) for a request that has
+ * already passed OTP verification. Never expose this to HTTP responses.
+ */
+export async function getCheckoutRequestRecord(
+  requestId: string
+): Promise<StoredCheckoutRequest | null> {
+  await ensureHydrated();
+  return memoryStore.get(requestId) ?? null;
+}
+
+/**
  * Ownership rule (email addresses are NOT verified, so they must never be the
  * sole authority): a request belongs to a user when it has been explicitly
  * claimed by their uid. Only still-unclaimed requests fall back to an email
@@ -435,6 +447,21 @@ export async function verifyOtpForCheckoutRequest(input: {
   record.status = 'otp_verified';
   await persistStore();
   return toSummary(record, true);
+}
+
+/**
+ * Roll a failed instant-settlement back to `awaiting_otp` so the customer can
+ * generate a fresh One-Time OTP and retry (e.g. after topping up the wallet)
+ * instead of being stranded in a non-retryable `otp_verified` state.
+ */
+export async function revertCheckoutRequestToAwaitingOtp(
+  requestId: string
+): Promise<void> {
+  await ensureHydrated();
+  const record = memoryStore.get(requestId);
+  if (!record || record.status !== 'otp_verified') return;
+  record.status = 'awaiting_otp';
+  await persistStore();
 }
 
 export async function markCheckoutRequestSettled(input: {

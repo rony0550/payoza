@@ -34,8 +34,10 @@ import {
   getPublicCheckoutRequest,
   listCustomerCheckoutRequests,
   markCheckoutRequestSettled,
+  revertCheckoutRequestToAwaitingOtp,
   verifyOtpForCheckoutRequest,
 } from '../store/checkoutRequestStore.ts';
+import { settleCheckoutRequestInstant } from '../services/checkoutSettlement.ts';
 
 export const checkoutRouter = Router();
 
@@ -530,11 +532,32 @@ checkoutRouter.post(
     }
 
     try {
-      const request = await verifyOtpForCheckoutRequest({
+      await verifyOtpForCheckoutRequest({
         requestId,
         otp: parsed.data.otp,
       });
-      res.json({ success: true, verified: true, request });
+
+      // Instant settlement: debit the wallet and activate the merchant order
+      // right here, so the customer never has to return to Payoza and the
+      // payment does not stay pending until the OTP expires.
+      const settlement = await settleCheckoutRequestInstant(requestId);
+      if (settlement.attempted && !settlement.settled) {
+        // Charging failed (e.g. insufficient balance). Roll the request back so
+        // the customer can top up and generate a fresh OTP instead of being
+        // stranded in a non-retryable verified state.
+        await revertCheckoutRequestToAwaitingOtp(requestId);
+      }
+      const request = (await getPublicCheckoutRequest(requestId)) ?? {
+        requestId,
+      };
+
+      res.json({
+        success: true,
+        verified: true,
+        settled: settlement.settled,
+        settlement,
+        request,
+      });
     } catch (err) {
       res.status(400).json({
         success: false,
