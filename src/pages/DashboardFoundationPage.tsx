@@ -2428,6 +2428,12 @@ Website ID: ${activePromptSiteId}${selectedExtWebsite?.requireApiKey ? `\nAPI Ke
                     icon: KeyRound,
                     badge: activeOtpRequestsCount,
                   },
+                  {
+                    key: 'transactions' as TabKey,
+                    shortLabel: 'History',
+                    icon: History,
+                    badge: 0,
+                  },
                 ] as const
               ).map((item) => {
                 const Icon = item.icon;
@@ -2472,9 +2478,7 @@ Website ID: ${activePromptSiteId}${selectedExtWebsite?.requireApiKey ? `\nAPI Ke
               ? activeAdminTab === 'admin-methods' ||
                 activeAdminTab === 'admin-rates' ||
                 activeAdminTab === 'admin-settings'
-              : activeTab === 'transactions' ||
-                activeTab === 'support' ||
-                activeTab === 'profile';
+              : activeTab === 'support' || activeTab === 'profile';
             const active = mobileDrawerOpen || isDrawerTabActive;
             const menuBadgeCount = inAdminWorkspace ? 0 : activeSupportCount;
             return (

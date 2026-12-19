@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import { getServerConfig } from '../config/env.ts';
+import {
+  isSupabaseAdminConfigured,
+  supabaseAdmin,
+} from '../../lib/supabase-admin.ts';
 import {
   findConnectedWebsite,
   verifyApiKeyHash,
@@ -39,71 +41,185 @@ export interface StoredCheckoutRequest {
 const REQUEST_TTL_MS = 15 * 60 * 1000; // 15 minutes
 export const OTP_TTL_MS = 60 * 1000; // 1 minute
 const MAX_OTP_ATTEMPTS = 5;
+const TABLE = 'checkout_requests';
 
-const DATA_DIR = path.resolve(process.cwd(), '.paynova-data');
-const STORE_FILE = path.resolve(DATA_DIR, 'checkout-requests.json');
+/**
+ * Checkout requests (and their One-Time OTP material) are stored in Supabase so
+ * they survive container restarts / redeploys, which is essential because the
+ * customer creates a request on the Payoza checkout page and verifies the OTP
+ * later. They used to live in an ephemeral JSON file under .paynova-data/.
+ */
+interface CheckoutRequestRow {
+  request_id: string;
+  website_id: string;
+  website_name: string | null;
+  website_domain: string | null;
+  website_logo_url: string | null;
+  customer_email: string;
+  amount_minor: number | string | null;
+  currency: string | null;
+  service_name: string | null;
+  order_id: string | null;
+  status: string | null;
+  created_at_utc: string | null;
+  expires_at_ms: number | string | null;
+  otp_salt: string | null;
+  otp_hmac: string | null;
+  otp_expires_at_ms: number | string | null;
+  otp_attempts: number | string | null;
+  authorized_uid: string | null;
+  payment_id: string | null;
+  transaction_id: string | null;
+  receipt_number: string | null;
+  settled_at_utc: string | null;
+}
 
+// In-memory backend used only by the automated test suite (VITEST=true).
 const memoryStore = new Map<string, StoredCheckoutRequest>();
-let hydrated = false;
 let cleanupTimerStarted = false;
 
 function isTestMode(): boolean {
   return process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test';
 }
 
-async function ensureHydrated(): Promise<void> {
-  if (!hydrated && !isTestMode()) {
-    hydrated = true;
-    if (STORE_FILE.startsWith(DATA_DIR + path.sep)) {
-      try {
-        const raw = await fs.readFile(STORE_FILE, 'utf8');
-        const parsed = JSON.parse(raw) as StoredCheckoutRequest[];
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            if (item && typeof item.requestId === 'string') {
-              memoryStore.set(item.requestId, item);
-            }
-          }
-        }
-      } catch {
-        // Store does not exist yet on first boot
-      }
-    }
-  } else {
-    hydrated = true;
-  }
-
-  if (!cleanupTimerStarted && !isTestMode()) {
-    cleanupTimerStarted = true;
-    const timer = setInterval(() => {
-      void purgeExpiredOtpsNow();
-    }, 15_000);
-    if (typeof timer.unref === 'function') {
-      timer.unref();
-    }
+function ensureSupabaseConfigured(): void {
+  if (!isSupabaseAdminConfigured) {
+    throw new Error(
+      'Supabase is not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY). Checkout requests require durable Supabase storage.'
+    );
   }
 }
 
-let persistQueue: Promise<void> = Promise.resolve();
+function ensureCleanupTimer(): void {
+  if (cleanupTimerStarted || isTestMode()) return;
+  cleanupTimerStarted = true;
+  const timer = setInterval(() => {
+    void purgeExpiredOtpsNow().catch(() => undefined);
+  }, 15_000);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+}
 
-async function persistStore(): Promise<void> {
-  if (isTestMode()) return;
-  if (!STORE_FILE.startsWith(DATA_DIR + path.sep)) return;
-  const runWrite = async () => {
-    try {
-      await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
-      const list = Array.from(memoryStore.values()).slice(-500);
-      const tmpFile = `${STORE_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-      await fs.writeFile(tmpFile, JSON.stringify(list, null, 2), {
-        mode: 0o600,
-      });
-      await fs.rename(tmpFile, STORE_FILE);
-    } catch (err) {
-      console.error('Unable to persist checkout request store:', err);
-    }
+function toNum(value: unknown): number {
+  const n =
+    typeof value === 'number' ? value : Number.parseFloat(String(value ?? ''));
+  return Number.isFinite(n) ? n : 0;
+}
+
+function rowToRecord(row: CheckoutRequestRow): StoredCheckoutRequest {
+  return {
+    requestId: row.request_id,
+    websiteId: row.website_id,
+    websiteName: row.website_name ?? '',
+    websiteDomain: row.website_domain ?? '',
+    ...(row.website_logo_url ? { websiteLogoUrl: row.website_logo_url } : {}),
+    customerEmail: row.customer_email,
+    amountMinor: toNum(row.amount_minor),
+    currency: 'USD',
+    serviceName: row.service_name ?? '',
+    orderId: row.order_id ?? '',
+    status: (row.status ?? 'awaiting_otp') as CheckoutRequestStatus,
+    createdAtUtc: row.created_at_utc ?? new Date().toISOString(),
+    expiresAtMs: toNum(row.expires_at_ms),
+    ...(row.otp_salt ? { otpSalt: row.otp_salt } : {}),
+    ...(row.otp_hmac ? { otpHmac: row.otp_hmac } : {}),
+    ...(row.otp_expires_at_ms != null
+      ? { otpExpiresAtMs: toNum(row.otp_expires_at_ms) }
+      : {}),
+    otpAttempts: toNum(row.otp_attempts),
+    ...(row.authorized_uid ? { authorizedUid: row.authorized_uid } : {}),
+    ...(row.payment_id ? { paymentId: row.payment_id } : {}),
+    ...(row.transaction_id ? { transactionId: row.transaction_id } : {}),
+    ...(row.receipt_number ? { receiptNumber: row.receipt_number } : {}),
+    ...(row.settled_at_utc ? { settledAtUtc: row.settled_at_utc } : {}),
   };
-  persistQueue = persistQueue.then(runWrite, runWrite);
-  await persistQueue;
+}
+
+function recordToRow(record: StoredCheckoutRequest) {
+  return {
+    request_id: record.requestId,
+    website_id: record.websiteId,
+    website_name: record.websiteName,
+    website_domain: record.websiteDomain,
+    website_logo_url: record.websiteLogoUrl ?? null,
+    customer_email: record.customerEmail,
+    amount_minor: record.amountMinor,
+    currency: record.currency,
+    service_name: record.serviceName,
+    order_id: record.orderId,
+    status: record.status,
+    created_at_utc: record.createdAtUtc,
+    expires_at_ms: record.expiresAtMs,
+    otp_salt: record.otpSalt ?? null,
+    otp_hmac: record.otpHmac ?? null,
+    otp_expires_at_ms: record.otpExpiresAtMs ?? null,
+    otp_attempts: record.otpAttempts,
+    authorized_uid: record.authorizedUid ?? null,
+    payment_id: record.paymentId ?? null,
+    transaction_id: record.transactionId ?? null,
+    receipt_number: record.receiptNumber ?? null,
+    settled_at_utc: record.settledAtUtc ?? null,
+  };
+}
+
+async function dbSelectOne(
+  requestId: string
+): Promise<StoredCheckoutRequest | null> {
+  ensureSupabaseConfigured();
+  const { data, error } = await supabaseAdmin
+    .from(TABLE)
+    .select('*')
+    .eq('request_id', requestId)
+    .maybeSingle();
+  if (error) {
+    throw new Error(`Unable to load checkout request: ${error.message}`);
+  }
+  return data ? rowToRecord(data as CheckoutRequestRow) : null;
+}
+
+async function dbUpsert(record: StoredCheckoutRequest): Promise<void> {
+  ensureSupabaseConfigured();
+  const { error } = await supabaseAdmin
+    .from(TABLE)
+    .upsert(recordToRow(record), { onConflict: 'request_id' });
+  if (error) {
+    throw new Error(`Unable to save checkout request: ${error.message}`);
+  }
+}
+
+async function dbDelete(requestId: string): Promise<boolean> {
+  ensureSupabaseConfigured();
+  const { data, error } = await supabaseAdmin
+    .from(TABLE)
+    .delete()
+    .eq('request_id', requestId)
+    .select('request_id');
+  if (error) {
+    throw new Error(`Unable to delete checkout request: ${error.message}`);
+  }
+  return Array.isArray(data) && data.length > 0;
+}
+
+// Backend-agnostic accessors: Supabase in real deployments, in-memory in tests.
+async function loadRecord(
+  requestId: string
+): Promise<StoredCheckoutRequest | null> {
+  if (isTestMode()) return memoryStore.get(requestId) ?? null;
+  return dbSelectOne(requestId);
+}
+
+async function saveRecord(record: StoredCheckoutRequest): Promise<void> {
+  if (isTestMode()) {
+    memoryStore.set(record.requestId, record);
+    return;
+  }
+  await dbUpsert(record);
+}
+
+async function removeRecord(requestId: string): Promise<boolean> {
+  if (isTestMode()) return memoryStore.delete(requestId);
+  return dbDelete(requestId);
 }
 
 function normalizeEmail(email: string): string {
@@ -129,13 +245,11 @@ function computeOtpHmac(
     .digest('hex');
 }
 
-function purgeExpiredRecordState(
+/** Wipe expired 1-minute OTP material from a record. Returns true if changed. */
+function clearExpiredOtp(
   record: StoredCheckoutRequest,
   now = Date.now()
-): { deletedRequest: boolean; changed: boolean } {
-  let changed = false;
-
-  // Delete expired 1-minute OTP material immediately from the database record
+): boolean {
   if (
     record.status === 'otp_generated' &&
     typeof record.otpExpiresAtMs === 'number' &&
@@ -145,27 +259,67 @@ function purgeExpiredRecordState(
     delete record.otpHmac;
     delete record.otpExpiresAtMs;
     record.status = 'awaiting_otp';
-    changed = true;
+    return true;
   }
+  return false;
+}
 
-  // Delete unsettled requests from the database once their overall TTL expires
-  if (record.status !== 'settled' && now > record.expiresAtMs) {
-    memoryStore.delete(record.requestId);
-    return { deletedRequest: true, changed: true };
-  }
-
-  return { deletedRequest: false, changed };
+/** Unsettled requests are removed once their overall 15-minute TTL expires. */
+function isRequestExpired(
+  record: StoredCheckoutRequest,
+  now = Date.now()
+): boolean {
+  return record.status !== 'settled' && now > record.expiresAtMs;
 }
 
 export async function purgeExpiredOtpsNow(now = Date.now()): Promise<number> {
+  if (isTestMode()) {
+    let mutatedCount = 0;
+    for (const record of Array.from(memoryStore.values())) {
+      let changed = false;
+      if (clearExpiredOtp(record, now)) changed = true;
+      if (isRequestExpired(record, now)) {
+        memoryStore.delete(record.requestId);
+        changed = true;
+      }
+      if (changed) mutatedCount += 1;
+    }
+    return mutatedCount;
+  }
+
+  ensureSupabaseConfigured();
   let mutatedCount = 0;
-  for (const record of Array.from(memoryStore.values())) {
-    const { changed } = purgeExpiredRecordState(record, now);
-    if (changed) mutatedCount += 1;
+
+  const cleared = await supabaseAdmin
+    .from(TABLE)
+    .update(
+      {
+        otp_salt: null,
+        otp_hmac: null,
+        otp_expires_at_ms: null,
+        status: 'awaiting_otp',
+      },
+      { count: 'exact' }
+    )
+    .eq('status', 'otp_generated')
+    .lt('otp_expires_at_ms', now);
+  if (cleared.error) {
+    throw new Error(`Unable to purge expired OTPs: ${cleared.error.message}`);
   }
-  if (mutatedCount > 0) {
-    await persistStore();
+  mutatedCount += cleared.count ?? 0;
+
+  const deleted = await supabaseAdmin
+    .from(TABLE)
+    .delete({ count: 'exact' })
+    .neq('status', 'settled')
+    .lt('expires_at_ms', now);
+  if (deleted.error) {
+    throw new Error(
+      `Unable to purge expired checkout requests: ${deleted.error.message}`
+    );
   }
+  mutatedCount += deleted.count ?? 0;
+
   return mutatedCount;
 }
 
@@ -208,7 +362,7 @@ export async function createCheckoutRequest(input: {
   apiKey?: string;
   authorizedUid?: string;
 }): Promise<CheckoutRequestSummary> {
-  await ensureHydrated();
+  ensureCleanupTimer();
   const website = await findConnectedWebsite(input.websiteId);
   if (!website) {
     throw new Error('Unknown or unauthorized website.');
@@ -252,17 +406,16 @@ export async function createCheckoutRequest(input: {
     ...(input.authorizedUid ? { authorizedUid: input.authorizedUid } : {}),
   };
 
-  memoryStore.set(requestId, record);
-  await persistStore();
+  await saveRecord(record);
   return toSummary(record, true);
 }
 
 export async function getPublicCheckoutRequest(
   requestId: string
 ): Promise<CheckoutRequestSummary | null> {
-  await ensureHydrated();
+  ensureCleanupTimer();
   await purgeExpiredOtpsNow();
-  const record = memoryStore.get(requestId);
+  const record = await loadRecord(requestId);
   if (!record) return null;
   return toSummary(record, true);
 }
@@ -275,8 +428,8 @@ export async function getPublicCheckoutRequest(
 export async function getCheckoutRequestRecord(
   requestId: string
 ): Promise<StoredCheckoutRequest | null> {
-  await ensureHydrated();
-  return memoryStore.get(requestId) ?? null;
+  ensureCleanupTimer();
+  return loadRecord(requestId);
 }
 
 /**
@@ -299,14 +452,48 @@ export async function listCustomerCheckoutRequests(input: {
   uid: string;
   customerEmail: string;
 }): Promise<CheckoutRequestSummary[]> {
-  await ensureHydrated();
+  ensureCleanupTimer();
   await purgeExpiredOtpsNow();
+
   const items: StoredCheckoutRequest[] = [];
-  for (const record of memoryStore.values()) {
-    if (resolveRequestOwnership(record, input)) {
-      items.push(record);
+  if (isTestMode()) {
+    for (const record of memoryStore.values()) {
+      if (resolveRequestOwnership(record, input)) {
+        items.push(record);
+      }
     }
+  } else {
+    const merged = new Map<string, StoredCheckoutRequest>();
+    const claimed = await supabaseAdmin
+      .from(TABLE)
+      .select('*')
+      .eq('authorized_uid', input.uid)
+      .order('created_at_utc', { ascending: false })
+      .limit(25);
+    if (claimed.error) {
+      throw new Error(`Unable to list checkout requests: ${claimed.error.message}`);
+    }
+    for (const row of claimed.data ?? []) {
+      const record = rowToRecord(row as CheckoutRequestRow);
+      merged.set(record.requestId, record);
+    }
+    const unclaimed = await supabaseAdmin
+      .from(TABLE)
+      .select('*')
+      .is('authorized_uid', null)
+      .eq('customer_email', normalizeEmail(input.customerEmail))
+      .order('created_at_utc', { ascending: false })
+      .limit(25);
+    if (unclaimed.error) {
+      throw new Error(`Unable to list checkout requests: ${unclaimed.error.message}`);
+    }
+    for (const row of unclaimed.data ?? []) {
+      const record = rowToRecord(row as CheckoutRequestRow);
+      merged.set(record.requestId, record);
+    }
+    items.push(...merged.values());
   }
+
   items.sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc));
   return items.slice(0, 25).map((r) => toSummary(r, false));
 }
@@ -320,9 +507,9 @@ export async function generateOneTimeOtpForRequest(input: {
   otpExpiresAtUtc: string;
   request: CheckoutRequestSummary;
 }> {
-  await ensureHydrated();
+  ensureCleanupTimer();
   await purgeExpiredOtpsNow();
-  const record = memoryStore.get(input.requestId);
+  const record = await loadRecord(input.requestId);
   if (!record) {
     throw new Error('Checkout request not found or expired.');
   }
@@ -353,7 +540,7 @@ export async function generateOneTimeOtpForRequest(input: {
   record.authorizedUid = input.uid;
   record.status = 'otp_generated';
 
-  await persistStore();
+  await saveRecord(record);
   return {
     otpCode,
     otpExpiresAtUtc: new Date(otpExpiresAtMs).toISOString(),
@@ -365,31 +552,22 @@ export async function verifyOtpForCheckoutRequest(input: {
   requestId: string;
   otp: string;
 }): Promise<CheckoutRequestSummary> {
-  await ensureHydrated();
-  const record = memoryStore.get(input.requestId);
+  ensureCleanupTimer();
+  const record = await loadRecord(input.requestId);
   if (!record) {
     throw new Error('Checkout request not found or expired.');
   }
 
   const now = Date.now();
-  if (
-    record.status === 'otp_generated' &&
-    typeof record.otpExpiresAtMs === 'number' &&
-    now > record.otpExpiresAtMs
-  ) {
-    delete record.otpSalt;
-    delete record.otpHmac;
-    delete record.otpExpiresAtMs;
-    record.status = 'awaiting_otp';
-    await persistStore();
+  if (clearExpiredOtp(record, now)) {
+    await saveRecord(record);
     throw new Error(
       'One-Time OTP expired after 1 minute and was deleted. Click Resend OTP in Payoza.'
     );
   }
 
-  const { deletedRequest } = purgeExpiredRecordState(record, now);
-  if (deletedRequest) {
-    await persistStore();
+  if (isRequestExpired(record, now)) {
+    await removeRecord(record.requestId);
     throw new Error('This checkout request has expired and was removed. Please create a new request.');
   }
 
@@ -432,7 +610,7 @@ export async function verifyOtpForCheckoutRequest(input: {
       delete record.otpSalt;
       delete record.otpHmac;
     }
-    await persistStore();
+    await saveRecord(record);
     const remaining = Math.max(0, MAX_OTP_ATTEMPTS - record.otpAttempts);
     throw new Error(
       remaining > 0
@@ -445,7 +623,7 @@ export async function verifyOtpForCheckoutRequest(input: {
   delete record.otpSalt;
   delete record.otpHmac;
   record.status = 'otp_verified';
-  await persistStore();
+  await saveRecord(record);
   return toSummary(record, true);
 }
 
@@ -457,11 +635,11 @@ export async function verifyOtpForCheckoutRequest(input: {
 export async function revertCheckoutRequestToAwaitingOtp(
   requestId: string
 ): Promise<void> {
-  await ensureHydrated();
-  const record = memoryStore.get(requestId);
+  ensureCleanupTimer();
+  const record = await loadRecord(requestId);
   if (!record || record.status !== 'otp_verified') return;
   record.status = 'awaiting_otp';
-  await persistStore();
+  await saveRecord(record);
 }
 
 export async function markCheckoutRequestSettled(input: {
@@ -472,8 +650,8 @@ export async function markCheckoutRequestSettled(input: {
   transactionId: string;
   receiptNumber: string;
 }): Promise<CheckoutRequestSummary> {
-  await ensureHydrated();
-  const record = memoryStore.get(input.requestId);
+  ensureCleanupTimer();
+  const record = await loadRecord(input.requestId);
   if (!record) {
     throw new Error('Checkout request not found.');
   }
@@ -497,6 +675,6 @@ export async function markCheckoutRequestSettled(input: {
   record.transactionId = input.transactionId;
   record.receiptNumber = input.receiptNumber;
   record.settledAtUtc = new Date().toISOString();
-  await persistStore();
+  await saveRecord(record);
   return toSummary(record, false);
 }

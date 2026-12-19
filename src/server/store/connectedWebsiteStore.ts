@@ -1,12 +1,14 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
-import fs from 'node:fs/promises';
 import net from 'node:net';
-import path from 'node:path';
 import {
   findOwnedWebsiteById,
   OWNED_WEBSITES_CATALOG,
 } from '../../lib/ownedWebsites.ts';
+import {
+  isSupabaseAdminConfigured,
+  supabaseAdmin,
+} from '../../lib/supabase-admin.ts';
 import type { ExternalWebsiteSummary } from '../../types/paynova.ts';
 
 export interface StoredConnectedWebsite {
@@ -170,16 +172,51 @@ export function sanitizeLogoUrl(raw: unknown): string | undefined {
   }
 }
 
-const DATA_DIR = path.resolve(process.cwd(), '.paynova-data');
-const STORE_FILE = path.resolve(DATA_DIR, 'connected-websites.json');
-const DEMO_SEED_SENTINEL = path.resolve(DATA_DIR, '.demo-websites-seeded');
 const SAFE_WEBSITE_ID_RE = /^[a-zA-Z0-9_-]{3,64}$/;
+const TABLE = 'connected_websites';
 
-const customWebsites = new Map<string, StoredConnectedWebsite>();
-let hydrated = false;
+/**
+ * Connected websites are stored in Supabase (table `connected_websites`).
+ *
+ * They used to live only in a local JSON file under .paynova-data/, which is
+ * ephemeral on Render: every restart / redeploy / spin-down wiped them, so a
+ * website worked right after being connected and then produced
+ * "Unknown or unauthorized website." after some time. Supabase is now the
+ * single source of truth so the records survive any container lifecycle.
+ */
+interface ConnectedWebsiteRow {
+  website_id: string;
+  name: string;
+  domain: string;
+  description: string | null;
+  logo_url: string | null;
+  webhook_url: string | null;
+  plans_url: string | null;
+  webhook_secret: string | null;
+  webhook_secret_prefix: string | null;
+  default_service_name: string | null;
+  status: string | null;
+  require_api_key: boolean | null;
+  api_key_prefix: string | null;
+  api_key_hash: string | null;
+  created_by_uid: string | null;
+  created_at_utc: string | null;
+}
+
+// In-memory backend used only by the automated test suite (VITEST=true) so the
+// unit tests stay hermetic and never hit a real database.
+const testWebsites = new Map<string, StoredConnectedWebsite>();
 
 function isTestMode(): boolean {
   return process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test';
+}
+
+function ensureSupabaseConfigured(): void {
+  if (!isSupabaseAdminConfigured) {
+    throw new Error(
+      'Supabase is not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY). Connected websites require durable Supabase storage.'
+    );
+  }
 }
 
 function generateWebhookSecret(): { secret: string; prefix: string } {
@@ -188,6 +225,145 @@ function generateWebhookSecret(): { secret: string; prefix: string } {
     secret,
     prefix: `${secret.slice(0, 18)}...`,
   };
+}
+
+function hashApiKey(rawKey: string): string {
+  return crypto.createHash('sha256').update(rawKey).digest('hex');
+}
+
+export function verifyApiKeyHash(rawKey: string, expectedHash: string): boolean {
+  const actualHash = hashApiKey(rawKey.trim());
+  const actualBuf = Buffer.from(actualHash, 'hex');
+  const expectedBuf = Buffer.from(expectedHash, 'hex');
+  return (
+    actualBuf.length === expectedBuf.length &&
+    crypto.timingSafeEqual(actualBuf, expectedBuf)
+  );
+}
+
+function rowToRecord(row: ConnectedWebsiteRow): StoredConnectedWebsite {
+  return {
+    websiteId: row.website_id,
+    name: row.name,
+    domain: row.domain,
+    description: row.description ?? '',
+    ...(row.logo_url ? { logoUrl: row.logo_url } : {}),
+    ...(row.webhook_url ? { webhookUrl: row.webhook_url } : {}),
+    ...(row.plans_url ? { plansUrl: row.plans_url } : {}),
+    ...(row.webhook_secret ? { webhookSecret: row.webhook_secret } : {}),
+    ...(row.webhook_secret_prefix
+      ? { webhookSecretPrefix: row.webhook_secret_prefix }
+      : {}),
+    defaultServiceName: row.default_service_name ?? '',
+    status: row.status === 'disabled' ? 'disabled' : 'active',
+    requireApiKey: Boolean(row.require_api_key),
+    apiKeyPrefix: row.api_key_prefix ?? '',
+    apiKeyHash: row.api_key_hash ?? '',
+    createdByUid: row.created_by_uid ?? '',
+    createdAtUtc: row.created_at_utc ?? new Date().toISOString(),
+  };
+}
+
+function recordToRow(record: StoredConnectedWebsite) {
+  return {
+    website_id: record.websiteId,
+    name: record.name,
+    domain: record.domain,
+    description: record.description,
+    logo_url: record.logoUrl ?? null,
+    webhook_url: record.webhookUrl ?? null,
+    plans_url: record.plansUrl ?? null,
+    webhook_secret: record.webhookSecret ?? null,
+    webhook_secret_prefix: record.webhookSecretPrefix ?? null,
+    default_service_name: record.defaultServiceName,
+    status: record.status,
+    require_api_key: record.requireApiKey,
+    api_key_prefix: record.apiKeyPrefix,
+    api_key_hash: record.apiKeyHash,
+    created_by_uid: record.createdByUid || null,
+    created_at_utc: record.createdAtUtc,
+  };
+}
+
+async function dbSelectAll(): Promise<StoredConnectedWebsite[]> {
+  ensureSupabaseConfigured();
+  const { data, error } = await supabaseAdmin.from(TABLE).select('*');
+  if (error) {
+    throw new Error(
+      `Unable to load connected websites from Supabase: ${error.message}`
+    );
+  }
+  return (data ?? []).map((row) => rowToRecord(row as ConnectedWebsiteRow));
+}
+
+async function dbSelectOne(
+  websiteId: string
+): Promise<StoredConnectedWebsite | null> {
+  ensureSupabaseConfigured();
+  const { data, error } = await supabaseAdmin
+    .from(TABLE)
+    .select('*')
+    .eq('website_id', websiteId)
+    .maybeSingle();
+  if (error) {
+    throw new Error(
+      `Unable to load connected website from Supabase: ${error.message}`
+    );
+  }
+  return data ? rowToRecord(data as ConnectedWebsiteRow) : null;
+}
+
+async function dbUpsert(record: StoredConnectedWebsite): Promise<void> {
+  ensureSupabaseConfigured();
+  const { error } = await supabaseAdmin
+    .from(TABLE)
+    .upsert(recordToRow(record), { onConflict: 'website_id' });
+  if (error) {
+    throw new Error(
+      `Unable to save connected website to Supabase: ${error.message}`
+    );
+  }
+}
+
+async function dbDelete(websiteId: string): Promise<boolean> {
+  ensureSupabaseConfigured();
+  const { data, error } = await supabaseAdmin
+    .from(TABLE)
+    .delete()
+    .eq('website_id', websiteId)
+    .select('website_id');
+  if (error) {
+    throw new Error(
+      `Unable to delete connected website from Supabase: ${error.message}`
+    );
+  }
+  return Array.isArray(data) && data.length > 0;
+}
+
+// Backend-agnostic accessors: Supabase in real deployments, in-memory in tests.
+async function listRecords(): Promise<StoredConnectedWebsite[]> {
+  if (isTestMode()) return Array.from(testWebsites.values());
+  return dbSelectAll();
+}
+
+async function loadRecord(
+  websiteId: string
+): Promise<StoredConnectedWebsite | null> {
+  if (isTestMode()) return testWebsites.get(websiteId) ?? null;
+  return dbSelectOne(websiteId);
+}
+
+async function saveRecord(record: StoredConnectedWebsite): Promise<void> {
+  if (isTestMode()) {
+    testWebsites.set(record.websiteId, record);
+    return;
+  }
+  await dbUpsert(record);
+}
+
+async function removeRecord(websiteId: string): Promise<boolean> {
+  if (isTestMode()) return testWebsites.delete(websiteId);
+  return dbDelete(websiteId);
 }
 
 function buildDemoWebsiteRecord(
@@ -211,77 +387,6 @@ function buildDemoWebsiteRecord(
     createdByUid,
     createdAtUtc: new Date().toISOString(),
   };
-}
-
-async function writeDemoSeedSentinel(): Promise<void> {
-  if (isTestMode()) return;
-  if (!DEMO_SEED_SENTINEL.startsWith(DATA_DIR + path.sep)) return;
-  try {
-    await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
-    await fs.writeFile(DEMO_SEED_SENTINEL, new Date().toISOString(), {
-      mode: 0o600,
-    });
-  } catch {
-    // Best-effort sentinel
-  }
-}
-
-async function ensureHydrated(): Promise<void> {
-  if (hydrated || isTestMode()) {
-    hydrated = true;
-    return;
-  }
-  hydrated = true;
-  if (!STORE_FILE.startsWith(DATA_DIR + path.sep)) return;
-  try {
-    const raw = await fs.readFile(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as StoredConnectedWebsite[];
-    if (Array.isArray(parsed)) {
-      for (const item of parsed) {
-        if (item && typeof item.websiteId === 'string') {
-          customWebsites.set(item.websiteId, item);
-        }
-      }
-    }
-  } catch {
-    // Store does not exist yet on first boot
-  }
-}
-
-let persistQueue: Promise<void> = Promise.resolve();
-
-async function persistStore(): Promise<void> {
-  if (isTestMode()) return;
-  if (!STORE_FILE.startsWith(DATA_DIR + path.sep)) return;
-  const runWrite = async () => {
-    try {
-      await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
-      const list = Array.from(customWebsites.values());
-      const tmpFile = `${STORE_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-      await fs.writeFile(tmpFile, JSON.stringify(list, null, 2), {
-        mode: 0o600,
-      });
-      await fs.rename(tmpFile, STORE_FILE);
-    } catch (err) {
-      console.error('Unable to persist connected websites store:', err);
-    }
-  };
-  persistQueue = persistQueue.then(runWrite, runWrite);
-  await persistQueue;
-}
-
-function hashApiKey(rawKey: string): string {
-  return crypto.createHash('sha256').update(rawKey).digest('hex');
-}
-
-export function verifyApiKeyHash(rawKey: string, expectedHash: string): boolean {
-  const actualHash = hashApiKey(rawKey.trim());
-  const actualBuf = Buffer.from(actualHash, 'hex');
-  const expectedBuf = Buffer.from(expectedHash, 'hex');
-  return (
-    actualBuf.length === expectedBuf.length &&
-    crypto.timingSafeEqual(actualBuf, expectedBuf)
-  );
 }
 
 function toPublicSummary(
@@ -316,8 +421,8 @@ export async function listAllConnectedWebsites(
   includeDisabled = false,
   includeSensitive = false
 ): Promise<ExternalWebsiteSummary[]> {
-  await ensureHydrated();
-  const customList = Array.from(customWebsites.values())
+  const records = await listRecords();
+  const customList = records
     .filter((w) => (includeDisabled ? true : w.status === 'active'))
     .map((w) => toPublicSummary(w, includeSensitive));
 
@@ -348,8 +453,7 @@ export async function findConnectedWebsite(websiteId: string): Promise<{
   requireApiKey: boolean;
   apiKeyHash?: string;
 } | null> {
-  await ensureHydrated();
-  const custom = customWebsites.get(websiteId);
+  const custom = await loadRecord(websiteId.trim());
   if (custom) {
     if (custom.status !== 'active') {
       return null;
@@ -386,14 +490,13 @@ export async function findConnectedWebsiteWithSecrets(websiteId: string): Promis
   webhookSecret?: string;
   webhookSecretPrefix?: string;
 } | null> {
-  await ensureHydrated();
-  const custom = customWebsites.get(websiteId.trim());
+  const custom = await loadRecord(websiteId.trim());
   if (!custom) return null;
   if (!custom.webhookSecret) {
     const wh = generateWebhookSecret();
     custom.webhookSecret = wh.secret;
     custom.webhookSecretPrefix = wh.prefix;
-    await persistStore();
+    await saveRecord(custom);
   }
   return {
     websiteId: custom.websiteId,
@@ -422,8 +525,6 @@ export async function registerExternalWebsite(input: {
   apiKey: string;
   webhookSecret: string;
 }> {
-  await ensureHydrated();
-
   const websiteId = input.websiteId.trim();
   if (!SAFE_WEBSITE_ID_RE.test(websiteId)) {
     throw new Error(
@@ -480,8 +581,7 @@ export async function registerExternalWebsite(input: {
     createdAtUtc: new Date().toISOString(),
   };
 
-  customWebsites.set(websiteId, record);
-  await persistStore();
+  await saveRecord(record);
 
   return {
     website: toPublicSummary(record, true),
@@ -494,8 +594,7 @@ export async function setConnectedWebsiteWebhook(
   websiteId: string,
   webhookUrlInput?: string
 ): Promise<ExternalWebsiteSummary | null> {
-  await ensureHydrated();
-  const record = customWebsites.get(websiteId.trim());
+  const record = await loadRecord(websiteId.trim());
   if (!record) return null;
   const cleanWebhook = validatePublicWebhookUrl(webhookUrlInput);
   if (cleanWebhook) {
@@ -508,7 +607,7 @@ export async function setConnectedWebsiteWebhook(
     record.webhookSecret = wh.secret;
     record.webhookSecretPrefix = wh.prefix;
   }
-  await persistStore();
+  await saveRecord(record);
   return toPublicSummary(record, true);
 }
 
@@ -516,8 +615,7 @@ export async function setConnectedWebsitePlansUrl(
   websiteId: string,
   plansUrlInput?: string
 ): Promise<ExternalWebsiteSummary | null> {
-  await ensureHydrated();
-  const record = customWebsites.get(websiteId.trim());
+  const record = await loadRecord(websiteId.trim());
   if (!record) return null;
   const clean = validatePublicPlansUrl(plansUrlInput);
   if (clean) {
@@ -525,27 +623,26 @@ export async function setConnectedWebsitePlansUrl(
   } else {
     delete record.plansUrl;
   }
-  await persistStore();
+  await saveRecord(record);
   return toPublicSummary(record, true);
 }
 
 export async function getConnectedWebsitePlansUrl(
   websiteId: string
 ): Promise<string | undefined> {
-  await ensureHydrated();
-  return customWebsites.get(websiteId.trim())?.plansUrl;
+  const record = await loadRecord(websiteId.trim());
+  return record?.plansUrl;
 }
 
 export async function rotateWebsiteWebhookSecret(
   websiteId: string
 ): Promise<{ website: ExternalWebsiteSummary; webhookSecret: string } | null> {
-  await ensureHydrated();
-  const record = customWebsites.get(websiteId.trim());
+  const record = await loadRecord(websiteId.trim());
   if (!record) return null;
   const wh = generateWebhookSecret();
   record.webhookSecret = wh.secret;
   record.webhookSecretPrefix = wh.prefix;
-  await persistStore();
+  await saveRecord(record);
   return {
     website: toPublicSummary(record, true),
     webhookSecret: wh.secret,
@@ -556,31 +653,24 @@ export async function setConnectedWebsiteStatus(
   websiteId: string,
   status: 'active' | 'disabled'
 ): Promise<ExternalWebsiteSummary | null> {
-  await ensureHydrated();
-  const record = customWebsites.get(websiteId.trim());
+  const record = await loadRecord(websiteId.trim());
   if (!record) return null;
   record.status = status;
-  await persistStore();
+  await saveRecord(record);
   return toPublicSummary(record, true);
 }
 
 export async function deleteConnectedWebsite(
   websiteId: string
 ): Promise<boolean> {
-  await ensureHydrated();
-  const deleted = customWebsites.delete(websiteId.trim());
-  if (deleted) {
-    await persistStore();
-  }
-  return deleted;
+  return removeRecord(websiteId.trim());
 }
 
 export async function setConnectedWebsiteLogo(
   websiteId: string,
   logoUrlInput?: string
 ): Promise<ExternalWebsiteSummary | null> {
-  await ensureHydrated();
-  const record = customWebsites.get(websiteId.trim());
+  const record = await loadRecord(websiteId.trim());
   if (!record) return null;
   const clean = sanitizeLogoUrl(logoUrlInput);
   if (clean) {
@@ -588,31 +678,29 @@ export async function setConnectedWebsiteLogo(
   } else {
     delete record.logoUrl;
   }
-  await persistStore();
+  await saveRecord(record);
   return toPublicSummary(record, true);
 }
 
 export async function connectDemoWebsitesInStore(
   createdByUid: string
 ): Promise<ExternalWebsiteSummary[]> {
-  await ensureHydrated();
   const results: ExternalWebsiteSummary[] = [];
   for (const demo of OWNED_WEBSITES_CATALOG) {
-    const existing = customWebsites.get(demo.websiteId);
+    const existing = await loadRecord(demo.websiteId);
     if (existing) {
       existing.status = 'active';
       existing.name = demo.name;
       existing.domain = demo.domain;
       existing.description = demo.description;
       existing.defaultServiceName = demo.defaultServiceName;
+      await saveRecord(existing);
       results.push(toPublicSummary(existing, true));
     } else {
       const created = buildDemoWebsiteRecord(demo, createdByUid);
-      customWebsites.set(demo.websiteId, created);
+      await saveRecord(created);
       results.push(toPublicSummary(created, true));
     }
   }
-  await persistStore();
-  await writeDemoSeedSentinel();
   return results;
 }

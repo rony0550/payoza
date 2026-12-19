@@ -1,59 +1,60 @@
 import crypto from 'node:crypto';
-import fsPromises from 'node:fs/promises';
-import path from 'node:path';
 import {
   assertWebhookTargetSafe,
   findConnectedWebsiteWithSecrets,
 } from '../store/connectedWebsiteStore.ts';
-import { supabaseAdmin } from '../../lib/supabase-admin.ts';
+import {
+  isSupabaseAdminConfigured,
+  supabaseAdmin,
+} from '../../lib/supabase-admin.ts';
 import type { WebhookDispatchResult } from '../../types/paynova.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), '.paynova-data');
-const DELIVERIES_FILE = path.resolve(DATA_DIR, 'webhook-deliveries.json');
-const deliveredPaymentIds = new Set<string>();
-let deliveriesHydrated = false;
+/**
+ * De-duplication log for delivered fulfillment webhooks. Persisted in the
+ * `webhook_deliveries` Supabase table so it survives restarts / redeploys
+ * (the container filesystem is ephemeral on Render). Tests use an in-memory
+ * set so they never touch the database.
+ */
+const TABLE = 'webhook_deliveries';
+const testDeliveredPaymentIds = new Set<string>();
 
 function isTestMode(): boolean {
   return process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test';
 }
 
-async function ensureDeliveriesHydrated(): Promise<void> {
-  if (deliveriesHydrated || isTestMode()) {
-    deliveriesHydrated = true;
-    return;
-  }
-  deliveriesHydrated = true;
-  if (!DELIVERIES_FILE.startsWith(DATA_DIR + path.sep)) return;
-  try {
-    const raw = await fsPromises.readFile(DELIVERIES_FILE, 'utf8');
-    const list = JSON.parse(raw) as string[];
-    if (Array.isArray(list)) {
-      for (const id of list.slice(-500)) {
-        if (typeof id === 'string') deliveredPaymentIds.add(id);
-      }
-    }
-  } catch {
-    // First boot
+function ensureSupabaseConfigured(): void {
+  if (!isSupabaseAdminConfigured) {
+    throw new Error(
+      'Supabase is not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY). Webhook delivery tracking requires durable Supabase storage.'
+    );
   }
 }
 
-async function markDeliverySucceeded(paymentId: string): Promise<void> {
-  deliveredPaymentIds.add(paymentId);
-  if (deliveredPaymentIds.size > 500) {
-    const first = deliveredPaymentIds.values().next().value;
-    if (first) deliveredPaymentIds.delete(first);
+async function deliveryExists(paymentId: string): Promise<boolean> {
+  if (isTestMode()) return testDeliveredPaymentIds.has(paymentId);
+  ensureSupabaseConfigured();
+  const { data, error } = await supabaseAdmin
+    .from(TABLE)
+    .select('payment_id')
+    .eq('payment_id', paymentId)
+    .maybeSingle();
+  if (error) {
+    throw new Error('Unable to read webhook delivery log from Supabase.');
   }
-  if (isTestMode()) return;
-  if (!DELIVERIES_FILE.startsWith(DATA_DIR + path.sep)) return;
+  return Boolean(data);
+}
+
+async function markDeliverySucceeded(paymentId: string): Promise<void> {
+  if (isTestMode()) {
+    testDeliveredPaymentIds.add(paymentId);
+    return;
+  }
+  ensureSupabaseConfigured();
   try {
-    await fsPromises.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
-    const tmp = `${DELIVERIES_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    await fsPromises.writeFile(
-      tmp,
-      JSON.stringify(Array.from(deliveredPaymentIds)),
-      { mode: 0o600 }
-    );
-    await fsPromises.rename(tmp, DELIVERIES_FILE);
+    const { error } = await supabaseAdmin
+      .from(TABLE)
+      .upsert({ payment_id: paymentId }, { onConflict: 'payment_id' });
+    if (error) throw new Error(error.message);
   } catch (err) {
     console.error('Failed to persist webhook delivery log:', err);
   }
@@ -158,17 +159,20 @@ export async function dispatchFulfillmentWebhook(params: {
   customerAccount: string;
   workspaceLabel?: string;
 }): Promise<WebhookDispatchResult> {
-  await ensureDeliveriesHydrated();
-
-  if (
-    params.eventType === 'payment.succeeded' &&
-    deliveredPaymentIds.has(params.paymentId)
-  ) {
-    return {
-      dispatched: false,
-      status: 'already_delivered',
-      message: 'Fulfillment webhook was already delivered for this payment.',
-    };
+  if (params.eventType === 'payment.succeeded') {
+    let alreadyDelivered = false;
+    try {
+      alreadyDelivered = await deliveryExists(params.paymentId);
+    } catch (err) {
+      console.error('Failed to read webhook delivery log:', err);
+    }
+    if (alreadyDelivered) {
+      return {
+        dispatched: false,
+        status: 'already_delivered',
+        message: 'Fulfillment webhook was already delivered for this payment.',
+      };
+    }
   }
 
   const website = await findConnectedWebsiteWithSecrets(params.websiteId);
